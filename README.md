@@ -1,6 +1,27 @@
-# magpie-deveco
+# magpie-deveco（non-stream fallback fork）
 
 magpie 供应商插件：华为 DevEco Code 的内置模型，用华为账号按 DevEco Code 的方式登录，列出账号自己的模型、对话补全与积分。
+
+> 这是上游 [liudengxing/magpie-deveco](https://github.com/liudengxing/magpie-deveco) 的 fork，只加了一处：**非流式兜底聚合**（见下）。
+
+## 本 fork 新增：非流式兜底聚合
+
+`stream !== true` 时仍先走 `/no-stream/chat/completions`（省资源）。若这条路径走不通——上游回 `406 Accept application/json is not supported`，或直接回了 `text/event-stream`——则退回流式端点、把 `stream` 置 `true` 重发一次，并把 SSE 聚合成一个标准的 `chat.completion` 整包 JSON 返回。
+
+- 聚合内容：`content`、`reasoning_content`、按 `index` 拼接的 `tool_calls`、`finish_reason`、`usage`（含 `prompt_tokens_details.cached_tokens`）、`system_fingerprint`。
+- 忽略 `:` keepalive 注释行与 `data: [DONE]`。
+- 调用方角度无差别：仍是 `Content-Type: application/json` 的一个整包；从头到尾不用自己读流。
+- 只有**非流式**请求才走兜底；`stream: true` 的请求原样透传。
+- 改动位置：`lib/no-stream.mjs`（新增）、`lib/fetch.mjs`（接入）。未改 vendor 代码。
+
+测试（无需账号/网络）：
+
+```bash
+node --test test/no-stream.test.mjs   # 21 项：“ ... ```
+node test/verify.mjs                  # 上游原有 62 项，全部通过
+```
+
+上游原有功能与配置不变：
 
 - 供应商 id：`deveco-code`
 - 对外模型：`GLM-5.1-DevEco`、`GLM-5.3-DevEco`（+ 内部视觉回落模型，默认隐藏）
@@ -42,6 +63,10 @@ magpie provider test deveco-code         # 期望：✓ chat …ms
 
 - magpie 账号凭据：`plugin-auth.json`（与 OpenCode `auth.json` 同格式，可互相迁移）
 - 长效 jwtToken：`<config>/opencode-deveco/jwt.json`（权限 0600，用于静默刷新 access token）
+
+## 上游来源
+
+上游仓库：<https://github.com/liudengxing/magpie-deveco>（MIT）。本 fork 仅新增 `lib/no-stream.mjs` 并在 `lib/fetch.mjs` 接入；其余代码与上游 `0.3.1` 一致。
 
 ## 排错
 
