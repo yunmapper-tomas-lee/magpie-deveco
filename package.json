@@ -1,7 +1,7 @@
 {
   "name": "magpie-deveco",
-  "version": "0.3.1",
-  "description": "magpie 供应商插件：华为 DevEco Code 的内置模型，用华为账号按 DevEco Code 的方式登录，列出账号自己的模型、对话补全与积分。",
+  "version": "0.3.2",
+  "description": "magpie 供应商插件：华为 DevEco Code 的内置模型，用华为账号按 DevEco Code 的方式登录，列出账号自己的模型、对话补全与积分。 (fork: non-stream SSE→JSON aggregation)",
   "type": "module",
   "main": "./index.mjs",
   "exports": {

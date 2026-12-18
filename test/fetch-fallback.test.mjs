@@ -1,0 +1,130 @@
+// 集成测试：createAuthedFetch 的非流式兜底聚合链路
+// 场景1: /no-stream 端点 406 -> 自动重试流式 -> 聚合 JSON
+// 场景2: 上游直接回 SSE(200) -> 直接聚合 JSON
+// 场景3: 上游正常 JSON 200 -> 原样透传
+// 场景4: 普通错误(400 非流式限制) -> 原样透传不重试
+import { readFileSync } from "node:fs";
+import { createAuthedFetch } from "../lib/fetch.mjs";
+
+const fixture = readFileSync(new URL("./fixtures/deveco-sse-sample.txt", import.meta.url), "utf8");
+let failed = 0;
+function check(name, cond, extra) {
+  if (cond) console.log(`  ok  ${name}`);
+  else {
+    failed++;
+    console.log(`FAIL  ${name}${extra ? " -> " + extra : ""}`);
+  }
+}
+
+function makeFetch(script) {
+  const calls = [];
+  const fn = async (input, init) => {
+    const url = String(input instanceof URL ? input.href : typeof input === "string" ? input : input.url);
+    calls.push({ url, init });
+    const step = script.shift();
+    if (!step) throw new Error("unexpected fetch call: " + url);
+    return step(url, init);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+const depsBase = {
+  getAuth: async () => ({ type: "oauth", access: "tok", expires: Date.now() + 3600_000 }),
+  persistAuth: async () => {},
+  refresh: async () => ({}),
+  loadJwt: async () => null,
+  baseUrl: "https://fake.deveco.invalid",
+};
+
+const jsonResp = (status, obj) =>
+  new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
+const sseResp = (text) =>
+  new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } });
+
+const body = JSON.stringify({
+  model: "deveco-code/DeepSeek-V4.1-Flash-1017",
+  messages: [{ role: "user", content: "hi" }],
+  stream: false,
+});
+
+// —— 场景1：406 -> 重试流式 -> 聚合 ——
+{
+  console.log("[1] /no-stream 406 -> 流式重试 -> 聚合");
+  const fetchImpl = makeFetch([
+    () => jsonResp(406, { error: { message: "Accept application/json is not supported (HTTP 406)" } }),
+    () => sseResp(fixture),
+    () => jsonResp(200, {}), // exitQueue
+  ]);
+  const devEcoFetch = createAuthedFetch({ ...depsBase, fetchImpl });
+  const resp = await devEcoFetch("https://fake.deveco.invalid/v1/chat/completions", {
+    method: "POST",
+    body,
+  });
+  check("第一个请求打 /no-stream", fetchImpl.calls[0].url.includes("/no-stream/chat/completions"), fetchImpl.calls[0].url);
+  check("第二个请求打 /chat/completions", fetchImpl.calls[1].url.includes("/chat/completions") && !fetchImpl.calls[1].url.includes("no-stream"), fetchImpl.calls[1].url);
+  const retryBody = JSON.parse(fetchImpl.calls[1].init.body);
+  check("重试请求 stream=true", retryBody.stream === true);
+  check("重试带 stream_options.include_usage", retryBody.stream_options?.include_usage === true);
+  check("响应是 JSON 200", resp.status === 200 && (resp.headers.get("content-type") || "").includes("json"));
+  const out = await resp.json();
+  check("聚合出完整 content", out.choices?.[0]?.message?.content === "Hi! How can I help you today?", JSON.stringify(out.choices?.[0]?.message?.content));
+  check("聚合出 reasoning_content", !!out.choices?.[0]?.message?.reasoning_content);
+  check("finish_reason=stop", out.choices?.[0]?.finish_reason === "stop");
+  check("usage 完整", out.usage?.completion_tokens === 33);
+}
+
+// —— 场景2：上游直接回 SSE -> 聚合 ——
+{
+  console.log("[2] 上游直接回 SSE(200) -> 聚合");
+  const fetchImpl = makeFetch([
+    () => sseResp(fixture),
+    () => jsonResp(200, {}),
+  ]);
+  const devEcoFetch = createAuthedFetch({ ...depsBase, fetchImpl });
+  const resp = await devEcoFetch("https://fake.deveco.invalid/v1/chat/completions", {
+    method: "POST",
+    body,
+  });
+  check("JSON 200", resp.status === 200 && (resp.headers.get("content-type") || "").includes("json"));
+  const out = await resp.json();
+  check("content 正确", out.choices?.[0]?.message?.content === "Hi! How can I help you today?");
+  check("没有重试调用(只1次chat+1次exit)", fetchImpl.calls.filter((c) => c.url.includes("chat/completions")).length === 1);
+}
+
+// —— 场景3：正常 JSON 透传 ——
+{
+  console.log("[3] 正常 JSON 200 -> 原样透传");
+  const fetchImpl = makeFetch([
+    () => jsonResp(200, { id: "x", object: "chat.completion", choices: [{ message: { content: "ok" } }] }),
+  ]);
+  const devEcoFetch = createAuthedFetch({ ...depsBase, fetchImpl });
+  const resp = await devEcoFetch("https://fake.deveco.invalid/v1/chat/completions", {
+    method: "POST",
+    body,
+  });
+  const out = await resp.json();
+  check("content 原样", out.choices?.[0]?.message?.content === "ok");
+  check("object 原样", out.id === "x");
+}
+
+// —— 场景4：普通 400 错误 -> 不重试原样透传 ——
+{
+  console.log("[4] 普通 400 -> 原样透传");
+  const fetchImpl = makeFetch([
+    () => jsonResp(400, { error: { message: "invalid model" } }),
+    () => jsonResp(200, {}), // exitQueue（fire-and-forget）
+  ]);
+  const devEcoFetch = createAuthedFetch({ ...depsBase, fetchImpl });
+  const resp = await devEcoFetch("https://fake.deveco.invalid/v1/chat/completions", {
+    method: "POST",
+    body,
+  });
+  check("保持 400", resp.status === 400);
+  const out = await resp.json();
+  check("错误体原样", out.error?.message === "invalid model");
+  check("没有重试 chat 请求", fetchImpl.calls.filter((c) => c.url.includes("chat/completions")).length === 1);
+}
+
+console.log(failed === 0 ? "\nALL PASS" : `\n${failed} FAILED`);
+process.exit(failed === 0 ? 0 : 1);

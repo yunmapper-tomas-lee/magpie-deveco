@@ -2,23 +2,26 @@
 
 magpie 供应商插件：华为 DevEco Code 的内置模型，用华为账号按 DevEco Code 的方式登录，列出账号自己的模型、对话补全与积分。
 
-> 这是上游 [liudengxing/magpie-deveco](https://github.com/liudengxing/magpie-deveco) 的 fork，只加了一处：**非流式兜底聚合**（见下）。
+> 这是上游 [liudengxing/magpie-deveco](https://github.com/liudengxing/magpie-deveco) 的 fork（基于 `0.3.1`），只加了一处：**非流式兜底聚合**（见下）。版本号 `0.3.2`。
 
-## 本 fork 新增：非流式兜底聚合
+## 本 fork 新增：非流式兜底聚合 (`lib/aggregate.mjs`)
 
-`stream !== true` 时仍先走 `/no-stream/chat/completions`（省资源）。若这条路径走不通——上游回 `406 Accept application/json is not supported`，或直接回了 `text/event-stream`——则退回流式端点、把 `stream` 置 `true` 重发一次，并把 SSE 聚合成一个标准的 `chat.completion` 整包 JSON 返回。
+`stream !== true` 时仍先走 `/no-stream/chat/completions`（省资源）。若这条路径走不通——上游回 `406 Accept application/json is not supported`、返回其他「只支持流式」类 400/415/422，或直接回了 `text/event-stream`——则自动改走流式端点并把 SSE 聚合成一个标准的 `chat.completion` 整包 JSON 返回。
 
-- 聚合内容：`content`、`reasoning_content`、按 `index` 拼接的 `tool_calls`、`finish_reason`、`usage`（含 `prompt_tokens_details.cached_tokens`）、`system_fingerprint`。
-- 忽略 `:` keepalive 注释行与 `data: [DONE]`。
+- 聚合内容：`content`、`reasoning_content`、按 `index` 合并的 `tool_calls`（`function.arguments` 分片拼接）、`finish_reason`、`usage`（含 `prompt_tokens_details.cached_tokens`）、`system_fingerprint`。
+- 忽略 `:` keepalive 注释行与 `data: [DONE]`；上游直接回 SSE 文本（即使 content-type 不是 event-stream）也能识别。
+- 重试请求会带 `stream_options: { include_usage: true }`，确保末尾的 usage chunk 一定回来。
+- 重试用的是归一化后的 body（`normalizeOpenAIChatBody` 的结果），保留 `max_tokens` 钳制、`developer→system`、`enable_thinking` 等修正。
 - 调用方角度无差别：仍是 `Content-Type: application/json` 的一个整包；从头到尾不用自己读流。
 - 只有**非流式**请求才走兜底；`stream: true` 的请求原样透传。
-- 改动位置：`lib/no-stream.mjs`（新增）、`lib/fetch.mjs`（接入）。未改 vendor 代码。
+- 改动位置：`lib/aggregate.mjs`（新增）、`lib/fetch.mjs`（接入）。未改 vendor 代码。
 
 测试（无需账号/网络）：
 
 ```bash
-node --test test/no-stream.test.mjs   # 21 项：“ ... ```
-node test/verify.mjs                  # 上游原有 62 项，全部通过
+node test/aggregate.test.mjs        # 聚合逻辑 + 真实 SSE 样本
+node test/fetch-fallback.test.mjs   # fetch 层兜底链路（4 场景）
+node test/verify.mjs                # 上游原有 62 项，全部通过
 ```
 
 上游原有功能与配置不变：
@@ -66,7 +69,7 @@ magpie provider test deveco-code         # 期望：✓ chat …ms
 
 ## 上游来源
 
-上游仓库：<https://github.com/liudengxing/magpie-deveco>（MIT）。本 fork 仅新增 `lib/no-stream.mjs` 并在 `lib/fetch.mjs` 接入；其余代码与上游 `0.3.1` 一致。
+上游仓库：<https://github.com/liudengxing/magpie-deveco>（MIT）。本 fork 仅新增 `lib/aggregate.mjs` 及其测试，并在 `lib/fetch.mjs` 接入；其余代码与上游 `0.3.1` 一致。
 
 ## 排错
 
