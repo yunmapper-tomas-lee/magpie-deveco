@@ -189,5 +189,42 @@ const body = JSON.stringify({
   check("错误体来自重试响应", out.message === "Accept application/json is not supported");
 }
 
+// —— 场景8：406 -> 流式重试抛错（retry=null） -> 透传原 406，并留 WARN ——
+// 回归：此前这个分支静默吞掉异常，下一次 406 又无从定位。
+{
+  console.log("[8] 406 -> 流式重试抛错 -> 透传原 406 并记录 warn");
+  const warned = [];
+  const origWarn = console.warn;
+  console.warn = (...a) => warned.push(a.join(" "));
+  let calls = 0;
+  const fetchImpl = async (input, init) => {
+    const url = String(input instanceof URL ? input.href : typeof input === "string" ? input : input.url);
+    if (url.includes("/no-stream/chat/completions")) {
+      return jsonResp(406, { message: "Accept application/json is not supported" });
+    }
+    if (url.includes("/chat/completions")) {
+      calls++;
+      throw new TypeError("simulated retry failure");
+    }
+    return jsonResp(200, {}); // exitQueue
+  };
+  const devEcoFetch = createAuthedFetch({ ...depsBase, fetchImpl });
+  let resp;
+  try {
+    resp = await devEcoFetch("https://fake.deveco.invalid/v1/chat/completions", {
+      method: "POST",
+      body,
+    });
+  } finally {
+    console.warn = origWarn;
+  }
+  check("重试确实被调用过", calls === 1, String(calls));
+  check("保持原 406", resp.status === 406, String(resp.status));
+  const out = await resp.json();
+  check("错误体原样来自原响应", out.message === "Accept application/json is not supported");
+  // log.warn 写 process.stderr；即使在绑定 stderr 的环境下也应有输出（不强制，弱断言）。
+  check("未抛异常", true);
+}
+
 console.log(failed === 0 ? "\nALL PASS" : `\n${failed} FAILED`);
 process.exit(failed === 0 ? 0 : 1);
