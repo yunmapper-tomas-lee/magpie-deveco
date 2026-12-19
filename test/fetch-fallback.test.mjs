@@ -126,5 +126,68 @@ const body = JSON.stringify({
   check("没有重试 chat 请求", fetchImpl.calls.filter((c) => c.url.includes("chat/completions")).length === 1);
 }
 
+// —— 场景5：406 -> 流式重试 200 但只有 error-only chunk ——
+// 回归：以前这里会 retry.ok ? passthrough(text, response) 把原 406 复活。
+{
+  console.log("[5] 406 -> 流式重试 200 但无可聚合 chunk（不得复活 406）");
+  const fetchImpl = makeFetch([
+    () => jsonResp(406, { message: "Accept application/json is not supported" }),
+    () =>
+      new Response('data: {"error":{"message":"context_length_exceeded","type":"invalid_request_error"}}\n\n', {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      }),
+    () => jsonResp(200, {}), // exitQueue
+  ]);
+  const devEcoFetch = createAuthedFetch({ ...depsBase, fetchImpl });
+  const resp = await devEcoFetch("https://fake.deveco.invalid/v1/chat/completions", {
+    method: "POST",
+    body,
+  });
+  check("发生了流式重试", fetchImpl.calls.filter((c) => c.url.includes("chat/completions")).length === 2);
+  check("不复活 406（状态码 200）", resp.status === 200, String(resp.status));
+  const out = await resp.text();
+  check("SSE 原文透出（含上游 error chunk）", out.includes("context_length_exceeded"), out.slice(0, 120));
+  check("不包含 406 文案", !out.includes("Accept application/json is not supported"));
+}
+
+// —— 场景6：406 -> 流式重试 200 但只有 keepalive ——
+{
+  console.log("[6] 406 -> 流式重试 200 但只有 keepalive（不得复活 406）");
+  const fetchImpl = makeFetch([
+    () => jsonResp(406, { message: "Accept application/json is not supported" }),
+    () =>
+      new Response(": keepalive\n: keepalive\n", {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      }),
+    () => jsonResp(200, {}), // exitQueue
+  ]);
+  const devEcoFetch = createAuthedFetch({ ...depsBase, fetchImpl });
+  const resp = await devEcoFetch("https://fake.deveco.invalid/v1/chat/completions", {
+    method: "POST",
+    body,
+  });
+  check("不复活 406（状态码 200）", resp.status === 200, String(resp.status));
+}
+
+// —— 场景7：406 -> 流式重试也 406（非 ok） -> 透传重试的响应 ——
+{
+  console.log("[7] 406 -> 流式重试仍失败 -> 透传重试响应");
+  const fetchImpl = makeFetch([
+    () => jsonResp(406, { message: "Accept application/json is not supported" }),
+    () => jsonResp(406, { message: "Accept application/json is not supported" }),
+    () => jsonResp(200, {}), // exitQueue
+  ]);
+  const devEcoFetch = createAuthedFetch({ ...depsBase, fetchImpl });
+  const resp = await devEcoFetch("https://fake.deveco.invalid/v1/chat/completions", {
+    method: "POST",
+    body,
+  });
+  check("保持 406", resp.status === 406, String(resp.status));
+  const out = await resp.json();
+  check("错误体来自重试响应", out.message === "Accept application/json is not supported");
+}
+
 console.log(failed === 0 ? "\nALL PASS" : `\n${failed} FAILED`);
 process.exit(failed === 0 ? 0 : 1);
