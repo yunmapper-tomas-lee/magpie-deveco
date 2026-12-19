@@ -226,5 +226,52 @@ const body = JSON.stringify({
   check("未抛异常", true);
 }
 
+// —— 场景9：流式请求 + 下游带 Accept: application/json -> 上游改写成 text/event-stream ——
+// 回归：上游 /chat/completions 只要看到 Accept: application/json 就立即 406
+//「Accept application/json is not supported」（dsh 的 16:38/16:39/16:40 三次 406）。
+{
+  console.log("[9] stream:true + Accept: application/json -> 改写 accept 头");
+  const streamBody = JSON.stringify({
+    model: "deveco-code/DeepSeek-V4.1-Flash-1017",
+    messages: [{ role: "user", content: "hi" }],
+    stream: true,
+  });
+  const fetchImpl = makeFetch([
+    () => sseResp(fixture),
+    () => jsonResp(200, {}), // exitQueue
+  ]);
+  const devEcoFetch = createAuthedFetch({ ...depsBase, fetchImpl });
+  const resp = await devEcoFetch("https://fake.deveco.invalid/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: streamBody,
+  });
+  const sent = fetchImpl.calls[0];
+  check("流式走 /chat/completions（不重写 no-stream）", sent.url.endsWith("/chat/completions"), sent.url);
+  const accept = sent.init.headers.get("accept");
+  check("accept 被改写成 text/event-stream", accept === "text/event-stream", String(accept));
+  check("状态 200", resp.status === 200, String(resp.status));
+}
+
+// —— 场景10：非流式请求 + 下游带 Accept: application/json -> 改写 accept 头 ——
+{
+  console.log("[10] stream:false + Accept: application/json -> 改写 accept 头");
+  const fetchImpl = makeFetch([
+    () => jsonResp(200, { id: "y", object: "chat.completion", choices: [{ message: { content: "ok" } }] }),
+    () => jsonResp(200, {}), // exitQueue
+  ]);
+  const devEcoFetch = createAuthedFetch({ ...depsBase, fetchImpl });
+  const resp = await devEcoFetch("https://fake.deveco.invalid/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body,
+  });
+  const sent = fetchImpl.calls[0];
+  check("非流式走 /no-stream/chat/completions", sent.url.includes("/no-stream/chat/completions"), sent.url);
+  const accept = sent.init.headers.get("accept");
+  check("accept 不再是 application/json", accept !== "application/json" && accept === "*/*", String(accept));
+  check("状态 200", resp.status === 200, String(resp.status));
+}
+
 console.log(failed === 0 ? "\nALL PASS" : `\n${failed} FAILED`);
 process.exit(failed === 0 ? 0 : 1);
